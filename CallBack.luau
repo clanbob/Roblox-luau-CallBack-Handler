@@ -6,890 +6,605 @@
 			- Global groups
 			- Per-player and per-instance
 
+		Each caller_id owns a doubly linked list of listeners in connect order.
+		Fire walks the list up to the newest listener that existed when it started,
+		so listeners added during a fire wait for the next one. A listener removed
+		while a fire is running keeps its forward link, so the running fire never
+		skips a live listener.
+
+		Wait yields until the next fire of a caller_id and returns what it was fired
+		with. It returns nothing when its batch, registry or group is destroyed first.
+
+		Per-instance registries are cleaned up when their instance is destroyed, and
+		per-player ones when the player leaves. Listening on a player that already left
+		gives a listener that never fires and holds nothing. An instance that was destroyed
+		before it was first listened on cant be told apart from a live one, its registry
+		stays until the group is destroyed.
+
+		A destroyed group or registry is cleared, using it again errors.
+
 	Author:
 		TheRoyalDrew
 ]]
 
--- Dynamic coroutine pool by clanbob/Luau-Thread-Pool TheRoyalDrew.
--- This replaces the single shared runner thread with a bounded reusable pool
+local module = {}
 
-local coroutine_create = coroutine.create
-local coroutine_resume = coroutine.resume
-local coroutine_running = coroutine.running
-local coroutine_yield = coroutine.yield
+local thread_module = require(game.ReplicatedStorage.Untils.Thread)
 
-local math_clamp = math.clamp
-local os_clock = os.clock
+local players = game:GetService("Players")
+local run_service = game:GetService("RunService")
 
-local table_clear = table.clear
-local table_insert = table.insert
+local DEFAULT_THREAD_POOL_SIZE_CAP = 64 -- workers, high enough to act as unbound growth
+local DEFAULT_THREAD_POOL_IDLE_TIME = 30 -- seconds between the pool's audits
 
-local task_spawn = task.spawn
-local task_wait = task.wait
+local listener_thread_pool = thread_module.DynamicPool(DEFAULT_THREAD_POOL_SIZE_CAP, DEFAULT_THREAD_POOL_IDLE_TIME)
 
-local DEFAULT_THREAD_POOL_SIZE_CAP = 999 -- set to 999 for unbound growth as default
-local DEFAULT_THREAD_POOL_IDLE_TIME = 30
+-- NOTE: weak keys, a player group nothing holds anymore is collected with its registries
+local player_groups = setmetatable({}, {__mode = "k"})
+local player_removing_connection: RBXScriptConnection? = nil
 
-local Queue = {}
-Queue.__index = Queue
-
-function Queue.New()
-	return setmetatable({
-		items = {},
-		first = 1,
-		last = 1,
-		size = 0,
-	}, Queue)
-end
-
-function Queue:Enqueue(item)
-	self.items[self.last] = item
-	self.last += 1
-	self.size += 1
-	return item
-end
-
-function Queue:Dequeue()
-	if self.size <= 0 then return end
-
-	local item = self.items[self.first]
-	self.items[self.first] = nil
-	self.first += 1
-	self.size -= 1
-
-	if self.size <= 0 then
-		self.first = 1
-		self.last = 1
-	end
-
-	return item
-end
-
-function Queue:DropFront(amount: number): number
-	if amount <= 0 or self.size <= 0 then return 0 end
-
-	local removed = math.min(amount, self.size)
-	local first = self.first
-	local last_removed = first + removed - 1
-
-	for index = first, last_removed do
-		self.items[index] = nil
-	end
-
-	self.size -= removed
-	self.first = last_removed + 1
-
-	if self.size <= 0 then
-		self.first = 1
-		self.last = 1
-	end
-
-	return removed
-end
-
-function Queue:Destroy()
-	table_clear(self.items)
-	self.first = 1
-	self.last = 1
-	self.size = 0
-end
-
-local DynamicThreadPool = {}
-DynamicThreadPool.__index = DynamicThreadPool
-
-function DynamicThreadPool:_DetermineThreadPoolUsage()
-	if self.size_cap <= 0 then return end
-
-	local threads_not_in_use = self.threads.size
-	if threads_not_in_use < self.threads_not_used_since_last_audit then
-		self.threads_not_used_since_last_audit = threads_not_in_use
-	end
-end
-
-function DynamicThreadPool:_ScheduleWorkerAudit()
-	if self.idle_time <= 0 then return end
-	if self.is_auditing then return end
-
-	self.is_auditing = true
-	task_spawn(function()
-		while self.threads do		
-			if self.idle_time <= 0 then
-				self.is_auditing = false
-				break
-			end
-
-			task_wait(self.idle_time)
-			if not self.threads then return end
-
-			local audit_time = os_clock()
-			local removed = self.threads:DropFront(self.threads_not_used_since_last_audit)
-
-			self.current_size -= removed
-			self.threads_not_used_since_last_audit = self.threads.size
-
-			if self.overload_thread and audit_time - self.used_overload_thread_time >= self.idle_time then
-				self.overload_thread = nil
-			end
-		end
-	end)
-end
-
-local function run(fn, ...)
-	fn(...)
-end
-
-function DynamicThreadPool:_CreateWorker(): thread
-	return coroutine_create(function()
-		while true do
-			run(coroutine_yield())
-			if not self.threads then return end
-
-			if self.current_size > self.size_cap then
-				self.current_size -= 1
-				return
-			end
-
-			self.threads:Enqueue(coroutine_running())
-		end
-	end)
-end
-
-function DynamicThreadPool:_RunOverload(fn: (...any) -> (), ...)
-	local cached_overload_runner = self.overload_thread
-	self.overload_thread = nil
-
-	fn(...)
-
-	self.overload_thread = cached_overload_runner
-end
-
-function DynamicThreadPool:_CreateOverloadThread(): thread
-	return coroutine_create(function()
-		while true do
-			self:_RunOverload(coroutine_yield())
-		end
-	end)
-end
-
-function DynamicThreadPool.new(size_cap: number?, idle_time: number?)
-	local resolved_size_cap = if size_cap == nil then DEFAULT_THREAD_POOL_SIZE_CAP else size_cap
-	local resolved_idle_time = if idle_time == nil then DEFAULT_THREAD_POOL_IDLE_TIME else idle_time
-
-	if resolved_size_cap < 0 then
-		error("Thread pool size cap must be greater than or equal to 0")
-	end
-
-	if resolved_idle_time < 0 then
-		error("Thread pool idle time must be greater than or equal to 0")
-	end
-
-	local self = setmetatable({
-		threads = Queue.New(),
-		overload_thread = nil,
-		size_cap = resolved_size_cap,
-		idle_time = resolved_idle_time,
-		threads_not_used_since_last_audit = 0,
-		used_overload_thread_time = os_clock(),
-		is_auditing = false,
-		current_size = 0,
-	}, DynamicThreadPool)
-
-	self:_ScheduleWorkerAudit()
-	return self
-end
-
-function DynamicThreadPool:AdjustSizeCap(new_size_cap: number)
-	if new_size_cap < 0 then
-		error("Thread pool size cap must be greater than or equal to 0")
-	end
-
-	if new_size_cap == self.size_cap then return end
-	self.size_cap = new_size_cap
-
-	local difference = self.current_size - self.size_cap
-	if difference <= 0 then return end
-
-	local removed = self.threads:DropFront(math.min(difference, self.threads.size))
-
-	self.current_size -= removed
-	self.threads_not_used_since_last_audit = math_clamp(
-		self.threads_not_used_since_last_audit - removed,
-		0,
-		self.size_cap :: number
-	)
-end
-
-function DynamicThreadPool:Spawn(fn: (...any) -> (), ...)
-	local runner_thread: thread
-
-	if not self.overload_thread then
-		local thread = self.threads:Dequeue()
-
-		if thread then
-			runner_thread = thread
-
-			self:_DetermineThreadPoolUsage()
-		elseif self.size_cap > self.current_size then
-			local new_thread = self:_CreateWorker()
-			coroutine_resume(new_thread)
-
-			self.current_size += 1
-			runner_thread = new_thread
-		else
-			self.overload_thread = self:_CreateOverloadThread()
-
-			coroutine_resume(self.overload_thread)
-			runner_thread = self.overload_thread
-		end
-	else
-		runner_thread = self.overload_thread
-	end
-
-	if runner_thread == self.overload_thread then
-		self.used_overload_thread_time = os_clock()
-	end
-
-	task_spawn(runner_thread, fn, ...)
-end
-
-local listener_thread_pool = DynamicThreadPool.new()
-
-local function run_listener_in_runner_thread(listener: Listener, ...)
-	listener_thread_pool:Spawn(listener.call_back, ...)
-end
-
-
-local player_removed_connection: RBXScriptConnection
-
--- Instance -> { registry, ... } (non-player instances)
-local cached_instance = {}
-
--- Player -> { registry, ... }
-local cached_player = {}
-
--- Registered registry -> connection (destroy event hook)
-local instance_removing_connection = {}
-
-
-
-local function remove_registry_from_cache(instance: Instance, registry : reg, is_player: boolean)
-	local cache = is_player and cached_player or cached_instance
-	local registries = cache[instance]
-	if not registries then return end
-
-	for i = #registries, 1, -1 do
-		if registries[i] == registry then
-			-- O(1) swap-remove, registry order is not semantically important.
-			local last = #registries
-			registries[i] = registries[last]
-			registries[last] = nil
-			break
-		end
-	end
-
-	if not next(registries) then
-		cache[instance] = nil
-
-		if is_player then
-			if not next(cache) and player_removed_connection then
-				player_removed_connection:Disconnect()
-				player_removed_connection = nil
-			end
-		end
-	end
-end
-
-
-local function disconnect_instance_connection(registry)
-	local connection = instance_removing_connection[registry]
-	if not connection then return end
-
-	connection:Disconnect()
-	instance_removing_connection[registry] = nil
-end
-
-
-
-local function clear_cache(instance)
-	if cached_instance[instance] then
-		for _, registry in pairs(cached_instance[instance]) do
-			disconnect_instance_connection(registry)
-		end
-
-		cached_instance[instance] = nil
-		return
-	end
-
-	if cached_player[instance] then
-		cached_player[instance] = nil
-
-		if not next(cached_player) and player_removed_connection then
-			player_removed_connection:Disconnect()
-			player_removed_connection = nil
-		end
-	end
-end
-
-
-
-local function add_to_cache(instance: Instance, registry, is_player: boolean)
-	local cache = is_player and cached_player or cached_instance
-
-	if not cache[instance] then
-		cache[instance] = {}
-	end
-
-	local registries = cache[instance]
-	registries[#registries + 1] = registry
-end
-
-
--- Ensures PlayerRemoving hook is connected once globally for this module state.
-local function new_player_removing_connection()
-	if player_removed_connection then return end
-
-	player_removed_connection = game.Players.PlayerRemoving:Connect(function(player)
-		if not cached_player[player] then return end
-
-		for _, registered_player_objects in pairs(cached_player[player]) do
-			registered_player_objects:Destroy(true)
-		end
-
-		clear_cache(player)
-	end)
-end
-
-
--- Note: the hook destroys only that registry, not every registry under the instance.
-local function new_removing_connection(event: RBXScriptSignal, reg)
-	disconnect_instance_connection(reg)
-
-	if not event then return end
-	instance_removing_connection[reg] = event:Once(function()
-		if reg.destroyed then return end
-		reg:Destroy()
-	end)
-end
-
--- Batch Container
-
-local batch = {}
-batch.__index = batch
-
--- parent is the table mapping caller_id -> batch.
-function batch.New(self, caller_id)
-	return setmetatable({
-		caller_id = caller_id,
-		parent = self,
-
-		next_index = 0,	-- Monotonic id used as a stable hash-key for listeners.
-
-		is_firing = false,
-		destroyed = false,
-		dirty = false,
-
-		dirty_listeners = {}, -- {index : number}		
-
-		pending = {},
-		active = {},
-	}, batch)
-end
-
-function batch:NextIndex()
-	self.next_index += 1
-	return self.next_index
-end
-
-function batch:ToPending(listener: Listener, index: number): Listener
-	listener.pending = true
-	self.pending[index] = listener
-	return listener
-end
-
-function batch:ToActive(listener: Listener, index: number): Listener
-	self.active[index] = listener
-	return listener
-end
-
-function batch:RemoveListener(index: number)
-	self.pending[index] = nil
-	self.active[index] = nil
-
-	self:CleanUp()
-end
-
--- Promote pending -> active after Fire().
-function batch:FlushPending()
-	if not next(self.pending) then return end
-
-	for _, listener in pairs(self.pending) do
-		if listener.connected then
-			listener.pending = false
-			self:ToActive(listener, listener.index)
-		end
-	end
-
-	table.clear(self.pending)
-end
-
--- Destroys the batch if it has no listeners.
-function batch:CleanUp()
-	if not next(self.active) and not next(self.pending) then
-		self:Destroy()
-	end
-end
-
-function batch:CleanUpAfterFire()
-	if self.dirty then self:Destroy() return end
-
-	if next(self.dirty_listeners) then		
-		for _, index in ipairs(self.dirty_listeners) do
-			self.pending[index] = nil
-			self.active[index] = nil
-		end
-
-		table.clear(self.dirty_listeners)
-	end
-
-	self:CleanUp()
-end
-
-
--- cleans up the batch object
-function batch:Destroy()
-	if self.destroyed then return end
-
-	if self.is_firing then
-		self.dirty = true
-		return
-	end
-
-	self.destroyed = true
-
-	if self.parent then
-		self.parent[self.caller_id] = nil
-	end
-
-	table.clear(self.pending)
-	table.clear(self.active)
-
-	self.parent = nil
-	self.caller_id = nil
-end
-
--- Listener Class
-
-
+---- Listener ----
 
 local Listener = {}
 Listener.__index = Listener
 
--- pending means the listener was created during an active Fire() cycle
-function Listener.New(self, call_back: (...any) -> (), index: number, once: boolean, pending: boolean)
-	return setmetatable({
-		call_back = call_back,
-		once = once,
-		index = index,
+local function release_batch(batch)
+	local batch_list = batch.batch_list
+	if batch_list and batch_list[batch.caller_id] == batch then
+		batch_list[batch.caller_id] = nil
+	end
 
-		connected = true,
-		pending = pending,
-		batch = self
-	}, Listener)
+	batch.batch_list = nil
 end
-
 
 function Listener:Disconnect()
 	if not self.connected then return end
 	self.connected = false
 
-	if not self.batch.is_firing then
-		self.batch:RemoveListener(self.index)
-	else	
-		table_insert(self.batch.dirty_listeners, self.index)
+	local batch = self.batch
+	local prev = self.prev
+	local next_listener = self.next
+
+	if prev then
+		prev.next = next_listener
+	else
+		batch.head = next_listener
+	end
+
+	if next_listener then
+		next_listener.prev = prev
+	else
+		batch.tail = prev
+	end
+
+	batch.count -= 1
+
+	-- NOTE: during a fire the links are kept, the running fire walks on through this listener
+	if batch.firing == 0 then
+		self.prev = nil
+		self.next = nil
+
+		if batch.count == 0 then
+			release_batch(batch)
+		end
 	end
 end
 
+---- Batch ----
 
--- Fires a listener asynchronously.
-function Listener.Fire(self, ...)
-	if self.once then
-		self:Disconnect()
-	end
+local Batch = {}
+Batch.__index = Batch
 
-	run_listener_in_runner_thread(self, ...)
+local function new_batch(batch_list: BatchList, caller_id: any)
+	local batch = setmetatable({
+		batch_list = batch_list,
+		caller_id = caller_id,
+
+		head = nil,
+		tail = nil,
+
+		count = 0,
+		last_id = 0,
+		firing = 0,
+	}, Batch)
+
+	batch_list[caller_id] = batch
+	return batch
 end
 
--- Default Callback Group
-
-local default = {}
-default.__index = default
-
-
--- Registers a listener into caller_id's batch.
-function default:Listen(caller_id: string, once: boolean, call_back: (...any) -> ()): Listener
-	if not self.batch_list[caller_id] then
-		self.batch_list[caller_id] = batch.New(self.batch_list, caller_id)
+local function resume_waiter(waiting_thread: thread)
+	if coroutine.status(waiting_thread) == "suspended" then
+		task.spawn(waiting_thread)
 	end
-
-	local batch = self.batch_list[caller_id]
-	local id = batch:NextIndex()
-
-	local listener = Listener.New(batch, call_back, id, once, false)
-
-	if batch.is_firing then
-		listener.pending = true
-		return batch:ToPending(listener, id)
-	end
-
-	return batch:ToActive(listener, id)
 end
 
+-- NOTE: disconnects every listener and leaves its batch list. the batch table itself isnt cleared,
+-- a fire that is still running reads it, and listeners that are disconnected later still point at it
+function Batch:Destroy()
+	local is_firing = self.firing > 0
 
-local function fire_batch(current_batch: batch, ...)
-	current_batch.is_firing = true
+	local listener = self.head
+	while listener do
+		local next_listener = listener.next
 
-	local k, listener = next(current_batch.active)
-	while k do
-		if listener.connected and not listener.pending then
-			Listener.Fire(listener, ...)
+		-- NOTE: a thread in Wait would never be resumed, it is woken with nothing. deferred so
+		-- the waiter's code doesnt run in the middle of this clean up
+		if listener.connected and listener.thread then
+			task.defer(resume_waiter, listener.thread)
+		end
+		listener.connected = false
+
+		if not is_firing then
+			listener.prev = nil
+			listener.next = nil
 		end
 
-		k, listener = next(current_batch.active, k)
+		listener = next_listener
 	end
 
-	current_batch.is_firing = false
+	self.head = nil
+	self.tail = nil
+	self.count = 0
 
-	if current_batch.parent then
-		current_batch:FlushPending()
-		current_batch:CleanUpAfterFire()
+	release_batch(self)
+end
+
+
+
+-- NOTE: errors point at the caller of the group's Listen, two calls up from here
+local function listen(batch_list: BatchList, caller_id: any, once: boolean?, call_back: ((...any) -> ())?, waiting_thread: thread?): Listener
+	if caller_id == nil then
+		error("[CallBack]: caller_id cant be nil", 3)
+	end
+	if not waiting_thread and type(call_back) ~= "function" then
+		error(`[CallBack]: a listener needs a function to call, got {typeof(call_back)}`, 3)
+	end
+
+	local batch = batch_list[caller_id] or new_batch(batch_list, caller_id)
+
+	local id = batch.last_id + 1
+	batch.last_id = id
+
+	local tail = batch.tail
+	local listener = setmetatable({
+		call_back = call_back,
+		thread = waiting_thread,
+		once = once,
+
+		id = id,
+		connected = true,
+		batch = batch,
+
+		prev = tail,
+		next = nil,
+	}, Listener)
+
+	if tail then
+		tail.next = listener
+	else
+		batch.head = listener
+	end
+
+	batch.tail = listener
+	batch.count += 1
+
+	return listener :: any
+end
+
+local function fire_batch(batch, ...: any)
+	local last_id = batch.last_id
+	batch.firing += 1
+
+	local listener = batch.head
+	while listener and listener.id <= last_id do
+		if listener.connected then
+			if listener.once then
+				listener:Disconnect()
+			end
+
+			local waiting_thread = listener.thread
+			if waiting_thread then
+				if coroutine.status(waiting_thread :: thread) == "suspended" then
+					task.spawn(waiting_thread, ...)
+				end
+			else
+				listener_thread_pool:Spawn(listener.call_back, ...)
+			end
+		end
+
+		listener = listener.next
+	end
+
+	batch.firing -= 1
+	if batch.firing == 0 and batch.count == 0 then
+		release_batch(batch)
 	end
 end
 
-function default:Fire(caller_id: string, ...)
-	local batch = self.batch_list[caller_id]
-	if not batch then return end
-
-	fire_batch(batch, ...)
+-- NOTE: yields
+local function wait_for(batch_list: BatchList, caller_id: any): ...any
+	listen(batch_list, caller_id, true, nil, coroutine.running())
+	return coroutine.yield()
 end
 
-function default:Destroy()
-	local to_destroy = {}
-	for _, batch in pairs(self.batch_list) do
-		table_insert(to_destroy, batch)
+local function has_listeners(batch_list: BatchList): boolean
+	for _, batch in batch_list do
+		if batch.count > 0 then
+			return true
+		end
 	end
-	
-	for _, batch in pairs(to_destroy) do
+
+	return false
+end
+
+local function get_current_ids(batch_list: BatchList): {any}
+	local ids = {}
+	for caller_id, batch in batch_list do
+		if batch.count > 0 then
+			table.insert(ids, caller_id)
+		end
+	end
+
+	return ids
+end
+
+local function destroy_batches(batch_list: BatchList)
+	for _, batch in batch_list do
 		batch:Destroy()
 	end
 
-	table.clear(self.batch_list)
-	table.clear(self)
-	setmetatable(self, nil)
+	table.clear(batch_list)
 end
 
-function default:GetListenerBatch(caller_id : string): batch
-	return self.batch_list[caller_id]
-end
 
-function default:GetCurrentIds(): {string}
-	local ids = {}	
-	for id in pairs(self.batch_list) do
-		table_insert(ids, id)
-	end
 
-	return ids
-end
+local Group = {}
+Group.__index = Group
 
-function default:Wait(caller_id : string)
-	if not caller_id then return end
-	local running_thread = coroutine.running()
-
-	self:Listen(caller_id, true, function(...)
-		task.spawn(running_thread, ...)
-	end)
-	return coroutine.yield()
-end
-
--- returns false if no active lisenters, else true	
-function default:CheckStatus(caller_id : string): boolean	
-	if not caller_id then
-		return if not next(self.batch_list) then false else true
-	end
-
-	if not self.batch_list[caller_id] then
-		return false
-	end
-
-	return next(self.batch_list[caller_id].active) ~= nil 
-		or next(self.batch_list[caller_id].pending) ~= nil
-end
-
--- Per-Player / Per-Instance Callback Group
-
--- Registry object owning caller_id -> batch mappings for one player/instance key.
-local registered = {}
-registered.__index = registered
-
--- Creates a registry and enrolls it into ownership caches.
--- For instance registries, attaches the initial destroy signal (default: Destroying).
-function registered.New(self, instance: Instance, is_player: boolean, destroy_event: RBXScriptSignal)
-	local reg = setmetatable({
+function Group.New(): Group
+	return setmetatable({
 		batch_list = {},
-		instance = instance,
-		parent = self,
-
-		is_player = is_player,
-	}, registered)
-
-	add_to_cache(instance, reg, is_player)
-
-	if is_player then
-		new_player_removing_connection()
-	else
-		new_removing_connection(destroy_event or instance.Destroying, reg)
-	end
-
-	return reg
+	}, Group) :: any
 end
 
-function registered:Connect(caller_id: string, once: boolean, call_back: (...any) -> ())
-	if not self.batch_list[caller_id] then
-		self.batch_list[caller_id] = batch.New(self.batch_list, caller_id)
+function Group:Listen(caller_id: any, once: boolean?, call_back: (...any) -> ()): Listener
+	return listen(self.batch_list, caller_id, once, call_back)
+end
+
+function Group:Fire(caller_id: any, ...: any)
+	local batch = self.batch_list[caller_id]
+	if batch then
+		fire_batch(batch, ...)
+	end
+end
+
+-- NOTE: yields until caller_id is next fired. returns nothing right away for a nil caller_id,
+-- and nothing if the group is destroyed first
+function Group:Wait(caller_id: any): ...any
+	if caller_id == nil then return end
+	return wait_for(self.batch_list, caller_id)
+end
+
+-- NOTE: true if caller_id has listeners, without a caller_id true if anything in the group has
+function Group:CheckStatus(caller_id: any): boolean
+	if caller_id == nil then
+		return has_listeners(self.batch_list)
 	end
 
 	local batch = self.batch_list[caller_id]
-	local id = batch:NextIndex()
-
-	local listener = Listener.New(batch, call_back, id, once, false)
-
-	if batch.is_firing then
-		listener.pending = true
-		return batch:ToPending(listener, id)
-	end
-
-	return batch:ToActive(listener, id)
+	return batch ~= nil and batch.count > 0
 end
 
--- Destroys this registry.
--- dont_clear_cach is used by cleanup handlers that already removed the cache key, should not be passed in manually.
-function registered:Destroy(dont_clear_cach: boolean)
-	if self.destroyed then return end
-	self.destroyed = true
-
-	if not self.is_player then
-		disconnect_instance_connection(self)
-	end
-
-	if not dont_clear_cach then
-		remove_registry_from_cache(self.instance, self, self.is_player)
-	end
-
-	table.clear(self.batch_list)
-
-	if self.parent then
-		self.parent.registered[self.instance] = nil
-	end
-
-	setmetatable(self, nil)
-end
-
--- returns a table of the currently active caller_ids
-function registered:GetCurrentIds(): {string}
-	local ids = {}	
-	for id in pairs(self.batch_list) do
-		table_insert(ids, id)
-	end
-
-	return ids
-end
-
-function registered:GetListenerBatch(caller_id : string): batch
+function Group:GetListenerBatch(caller_id: any): Batch?
 	return self.batch_list[caller_id]
 end
 
--- By-Instance Interface
-
-local by_instance = {}
-by_instance.__index = by_instance
-
-function by_instance:Listen(instance: Instance, caller_id: string, once: boolean, call_back: (...any) -> ())
-	if not self.registered[instance] then
-		self.registered[instance] = registered.New(self, instance, self.is_player)
-	end
-
-	return self.registered[instance]:Connect(caller_id, once, call_back)
+function Group:GetCurrentIds(): {any}
+	return get_current_ids(self.batch_list)
 end
 
-function by_instance:Fire(instance: Instance, caller_id: string, ...)
-	local reg = self.registered[instance]
-	if not reg then return end
+function Group:Destroy()
+	destroy_batches(self.batch_list)
 
-	local batch = reg.batch_list[caller_id]
-	if not batch then return end
-
-	fire_batch(batch, ...)
-end
-
-function by_instance:GetRegistered(instance: Instance)
-	return self.registered[instance]
-end
-
--- returns false if no active lisenters, else true
--- each param is optional
-function by_instance:CheckStatus(instance : Instance, caller_id : string): boolean	
-	if not caller_id or not instance then
-		return if not next(self.registered) then false else true
-	end
-
-	local reg = self:GetRegistered(instance)
-	if not reg then
-		return false
-	end
-
-	local batch = reg.batch_list[caller_id]
-	if not batch then
-		return false
-	end
-
-	return next(batch.active) ~= nil or next(batch.pending) ~= nil
-end
-
-
--- Sets a custom destroy signal for one instance registry.
--- lock prevents replacing that signal later for this registry.
--- passing nil for event will remove the current destroy event, leaving no clean-up events. can save memory
--- if you know the instance will not be destroyed
-function by_instance:UseCustomDestroyEventForInstance(instance: Instance, lock: boolean, event: RBXScriptSignal)
-	if self.is_player then
-		error("players can not have custom destroyed events")
-	end
-
-	if not self.registered[instance] then
-		self.registered[instance] = registered.New(self, instance, false, event)
-	elseif not self.registered[instance].lock_event then
-		new_removing_connection(event, self.registered[instance])
-	end
-	self.registered[instance].lock_event = lock
-end
-
-function by_instance:Wait(instance : Instance, caller_id : string)
-	if not instance or not caller_id then return end
-	local running_thread = coroutine.running()
-
-	self:Listen(instance, caller_id, true, function(...)
-		task.spawn(running_thread, ...)
-	end)
-	return coroutine.yield()
-end
-
-function by_instance:Destroy()
-	-- Copy first to avoid mutating self.registered while iterating it.
-	local to_destroy = {}
-	for _, reg in pairs(self.registered) do
-		to_destroy[#to_destroy + 1] = reg
-	end
-
-	for _, reg in ipairs(to_destroy) do
-		reg:Destroy()
-	end
-
-	table.clear(self.registered)
 	table.clear(self)
 	setmetatable(self, nil)
 end
 
--- Public
 
-local CallBack = {}
 
-function CallBack.New(): default
-	return setmetatable({
-		batch_list = {}
-	}, default)
-end
+local Registry = {}
+Registry.__index = Registry
 
-function CallBack.NewByPlayer(): by_player
-	if not game:GetService("RunService"):IsServer() then
-		warn("CallBack.NewByPlayer() should only used from the server")
-		return
+local function hook_destroy_event(registry, event: RBXScriptSignal?)
+	if registry.destroy_connection then
+		registry.destroy_connection:Disconnect()
+		registry.destroy_connection = nil
 	end
 
-	return setmetatable({
-		registered = {},
-		is_player = true
-	}, by_instance)
+	if not event then return end
+
+	registry.destroy_connection = event:Once(function()
+		registry:Destroy()
+	end)
 end
 
-function CallBack.NewByInstance(): by_instance
-	return setmetatable({
-		registered = {},
-	}, by_instance)
+function Registry:Connect(caller_id: any, once: boolean?, call_back: (...any) -> ()): Listener
+	return listen(self.batch_list, caller_id, once, call_back)
 end
 
--- thread pool path 
-CallBack.GlobalThreadPool = { }
+function Registry:GetCurrentIds(): {any}
+	return get_current_ids(self.batch_list)
+end
 
-function CallBack.GlobalThreadPool:ConfigureThreadPool(size_cap: number?, idle_time: number?)
+function Registry:GetListenerBatch(caller_id: any): Batch?
+	return self.batch_list[caller_id]
+end
+
+function Registry:Destroy()
+	if self.destroy_connection then
+		self.destroy_connection:Disconnect()
+	end
+
+	local owner = self.owner
+	if owner.registered and owner.registered[self.instance] == self then
+		owner.registered[self.instance] = nil
+	end
+
+	destroy_batches(self.batch_list)
+
+	table.clear(self)
+	setmetatable(self, nil)
+end
+
+
+
+local InstanceGroup = {}
+InstanceGroup.__index = InstanceGroup
+
+local function track_player_group(group)
+	player_groups[group] = true
+
+	if player_removing_connection then return end
+	player_removing_connection = players.PlayerRemoving:Connect(function(player: Player)
+		for player_group in player_groups do
+			local registry = player_group.registered[player]
+			if registry then
+				registry:Destroy()
+			end
+		end
+	end)
+end
+
+-- NOTE: a player that left has had its PlayerRemoving, a registry made for it now would never be cleaned up
+local function has_left(self, instance: Instance): boolean
+	return self.is_player and not instance:IsDescendantOf(players)
+end
+
+-- NOTE: a detached registry isnt kept by the group, nothing fires it and it goes with its listeners
+local function new_registry(self, instance: Instance, destroy_event: RBXScriptSignal?, detached: boolean?)
+	local registry = setmetatable({
+		batch_list = {},
+		instance = instance,
+		owner = self,
+
+		is_player = self.is_player,
+		lock_event = false,
+		destroy_connection = nil,
+	}, Registry)
+
+	if detached then
+		return registry
+	end
+
+	self.registered[instance] = registry
+
+	if not self.is_player then
+		hook_destroy_event(registry, destroy_event)
+	end
+
+	return registry
+end
+
+local function get_registry(self, instance: Instance)
+	local registry = self.registered[instance]
+	if registry then
+		return registry
+	end
+
+	if has_left(self, instance) then
+		return new_registry(self, instance, nil, true)
+	end
+
+	return new_registry(self, instance, instance.Destroying)
+end
+
+local function new_instance_group(is_player: boolean)
+	return setmetatable({
+		registered = {}, -- [instance] = registry
+		is_player = is_player,
+	}, InstanceGroup)
+end
+
+function InstanceGroup:Listen(instance: Instance, caller_id: any, once: boolean?, call_back: (...any) -> ()): Listener
+	return listen(get_registry(self, instance).batch_list, caller_id, once, call_back)
+end
+
+function InstanceGroup:Fire(instance: Instance, caller_id: any, ...: any)
+	local registry = self.registered[instance]
+	if not registry then return end
+
+	local batch = registry.batch_list[caller_id]
+	if batch then
+		fire_batch(batch, ...)
+	end
+end
+
+function InstanceGroup:GetRegistered(instance: Instance): Registry?
+	return self.registered[instance]
+end
+
+-- NOTE: true if there are listeners. without an instance every instance is checked, without
+-- a caller_id every caller_id of the instance
+function InstanceGroup:CheckStatus(instance: Instance?, caller_id: any): boolean
+	if instance == nil then
+		for _, registry in self.registered do
+			if has_listeners(registry.batch_list) then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	local registry = self.registered[instance]
+	if not registry then return false end
+
+	if caller_id == nil then
+		return has_listeners(registry.batch_list)
+	end
+
+	local batch = registry.batch_list[caller_id]
+	return batch ~= nil and batch.count > 0
+end
+
+-- NOTE: sets a custom destroy signal for one instance's registry, lock stops it being replaced later.
+-- a nil event removes the current one and leaves the registry with no clean up, which saves a
+-- connection for an instance that is known to never be destroyed
+function InstanceGroup:UseCustomDestroyEventForInstance(instance: Instance, lock: boolean, event: RBXScriptSignal?)
+	if self.is_player then
+		error("[CallBack]: a player group cant have custom destroy events", 2)
+	end
+
+	local registry = self.registered[instance]
+	if not registry then
+		registry = new_registry(self, instance, event)
+	elseif registry.lock_event then
+		return
+	else
+		hook_destroy_event(registry, event)
+	end
+
+	registry.lock_event = lock
+end
+
+-- NOTE: yields until caller_id is next fired for the instance. returns nothing right away without an
+-- instance or caller_id or for a player that left, and nothing if the registry is destroyed first
+function InstanceGroup:Wait(instance: Instance, caller_id: any): ...any
+	if not instance or caller_id == nil then return end
+	if not self.registered[instance] and has_left(self, instance) then return end
+
+	return wait_for(get_registry(self, instance).batch_list, caller_id)
+end
+
+function InstanceGroup:Destroy()
+	-- NOTE: collected first, a registry removes itself from self.registered when destroyed
+	local registries = {}
+	for _, registry in self.registered do
+		table.insert(registries, registry)
+	end
+
+	for _, registry in registries do
+		registry:Destroy()
+	end
+
+	player_groups[self] = nil
+
+	table.clear(self)
+	setmetatable(self, nil)
+end
+
+---- public ----
+
+function module.New(): Group
+	return Group.New()
+end
+
+-- NOTE: server only, returns nil on a client
+function module.NewByPlayer(): PlayerGroup?
+	if not run_service:IsServer() then
+		return warn("[CallBack]: NewByPlayer() can only be used on the server")
+	end
+
+	local group = new_instance_group(true)
+	track_player_group(group)
+
+	return group :: any
+end
+
+function module.NewByInstance(): InstanceGroup
+	return new_instance_group(false) :: any
+end
+
+-- NOTE: every group's listeners run on this one pool
+module.GlobalThreadPool = {}
+
+function module.GlobalThreadPool:ConfigureThreadPool(size_cap: number?, idle_time: number?)
 	if size_cap ~= nil then
 		listener_thread_pool:AdjustSizeCap(size_cap)
 	end
 
 	if idle_time ~= nil then
-		if idle_time < 0 then
-			error("Thread pool idle time must be greater than or equal to 0")
-		end
-
-		listener_thread_pool.idle_time = idle_time
-		listener_thread_pool:_ScheduleWorkerAudit()
+		listener_thread_pool:AdjustIdleTime(idle_time)
 	end
 end
 
-function CallBack.GlobalThreadPool:GetThreadPoolSize()
-	return listener_thread_pool.current_size
+function module.GlobalThreadPool:GetThreadPoolSize(): number
+	return listener_thread_pool:GetCurrentSize()
 end
 
--- Types
+type BatchList = {[any]: any}
 
 export type Listener = {
+	connected: boolean,
 	Disconnect: (self: Listener) -> (),
 }
 
-export type batch = {
-	Destroy: (self: batch) -> (),
+export type Batch = {
+	count: number,
+	Destroy: (self: Batch) -> (),
 }
 
-export type default = {
-	Fire: (self: default, caller_id: string, ...any) -> (),
-	Listen: (self: default, caller_id: string, once: boolean, call_back: (...any) -> ()) -> Listener,
-	CheckStatus: (self: default, caller_id: string) -> boolean,
-	GetListenerBatch: (self: default, caller_id: string) -> batch,
-	GetCurrentIds : (self : default) -> {string},
-	Wait : (self : default, caller_id : string) -> (...any),
-	Destroy: (self: default) -> (),
+export type Group = {
+	Fire: (self: Group, caller_id: any, ...any) -> (),
+	Listen: (self: Group, caller_id: any, once: boolean?, call_back: (...any) -> ()) -> Listener,
+	CheckStatus: (self: Group, caller_id: any?) -> boolean,
+	GetListenerBatch: (self: Group, caller_id: any) -> Batch?,
+	GetCurrentIds: (self: Group) -> {any},
+	Wait: (self: Group, caller_id: any) -> ...any,
+	Destroy: (self: Group) -> (),
 }
 
-export type reg = {
-	Destroy: (self: reg) -> (),
-	GetCurrentIds : (self : reg) -> {string},
-	GetListenerBatch: (self: reg, caller_id: string) -> batch,
+export type Registry = {
+	Connect: (self: Registry, caller_id: any, once: boolean?, call_back: (...any) -> ()) -> Listener,
+	Destroy: (self: Registry) -> (),
+	GetCurrentIds: (self: Registry) -> {any},
+	GetListenerBatch: (self: Registry, caller_id: any) -> Batch?,
 }
 
-export type by_player = {
-	Fire: (self: by_player, player: Player, caller_id: string, ...any) -> (),
-	Listen: (self: by_player, player: Player, caller_id: string, once: boolean, call_back: (...any) -> ()) -> Listener,
-	GetRegistered: (self: by_player, player: Player) -> reg,
-	CheckStatus: (self: by_player, player: Player, caller_id: string) -> boolean,
-	Destroy: (self: by_player) -> (),
+export type PlayerGroup = {
+	Fire: (self: PlayerGroup, player: Player, caller_id: any, ...any) -> (),
+	Listen: (self: PlayerGroup, player: Player, caller_id: any, once: boolean?, call_back: (...any) -> ()) -> Listener,
+	GetRegistered: (self: PlayerGroup, player: Player) -> Registry?,
+	CheckStatus: (self: PlayerGroup, player: Player?, caller_id: any?) -> boolean,
+	Wait: (self: PlayerGroup, player: Player, caller_id: any) -> ...any,
+	Destroy: (self: PlayerGroup) -> (),
 }
 
-export type by_instance = {
-	Fire: (self: by_instance, instance: Instance, caller_id: string, ...any) -> (),
-	Listen: (self: by_instance, instance: Instance, caller_id: string, once: boolean, call_back: (...any) -> ()) -> Listener,
-	GetRegistered: (self: by_instance, instance: Instance) -> reg,
-	CheckStatus: (self: by_instance, instance: Instance, caller_id: string) -> boolean,
-	UseCustomDestroyEventForInstance: (self: by_instance, instance: Instance, lock: boolean, event: RBXScriptSignal) -> (),
-	Wait : (self : by_instance, instance : Instance, caller_id : string) -> (...any),
-	Destroy: (self: by_instance) -> (),
+export type InstanceGroup = {
+	Fire: (self: InstanceGroup, instance: Instance, caller_id: any, ...any) -> (),
+	Listen: (self: InstanceGroup, instance: Instance, caller_id: any, once: boolean?, call_back: (...any) -> ()) -> Listener,
+	GetRegistered: (self: InstanceGroup, instance: Instance) -> Registry?,
+	CheckStatus: (self: InstanceGroup, instance: Instance?, caller_id: any?) -> boolean,
+	UseCustomDestroyEventForInstance: (self: InstanceGroup, instance: Instance, lock: boolean, event: RBXScriptSignal?) -> (),
+	Wait: (self: InstanceGroup, instance: Instance, caller_id: any) -> ...any,
+	Destroy: (self: InstanceGroup) -> (),
 }
 
-return CallBack
+-- NOTE: the names these types had before, other modules still use them
+export type batch = Batch
+export type default = Group
+export type reg = Registry
+export type by_player = PlayerGroup
+export type by_instance = InstanceGroup
+
+return module
