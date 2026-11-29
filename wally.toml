@@ -1,0 +1,13 @@
+[package]
+name = "clanbob/callback"
+description = "Mutation-safe callback dispatcher for Roblox Luau with global, per-player and per-instance groups"
+version = "0.1.0"
+license = "MIT"
+authors = ["TheRoyalDrew"]
+realm = "shared"
+registry = "https://github.com/UpliftGames/wally-index"
+repository = "https://github.com/clanbob/Roblox-luau-CallBack-Handler"
+exclude = [".github", "extras"]
+
+[dependencies]
+Thread = "clanbob/thread-pool@0.1.0"

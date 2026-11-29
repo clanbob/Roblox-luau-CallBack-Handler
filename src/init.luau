@@ -29,7 +29,7 @@
 
 local module = {}
 
-local thread_module = require(game.ReplicatedStorage.Untils.Thread)
+local thread_module = require(script.Parent.Thread)
 
 local players = game:GetService("Players")
 local run_service = game:GetService("RunService")

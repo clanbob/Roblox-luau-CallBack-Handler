@@ -1,0 +1,12 @@
+# Wally
+/Packages
+/ServerPackages
+/DevPackages
+wally.lock
+
+# Rojo builds
+*.rbxm
+*.rbxmx
+*.rbxl
+*.rbxlx
+sourcemap.json

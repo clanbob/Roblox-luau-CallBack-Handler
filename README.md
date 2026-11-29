@@ -33,13 +33,24 @@ It stays correct when listeners are added or removed while a fire is running.
 
 ## Install
 
-`CallBack.luau` runs its listeners on a thread pool from [Luau-Thread-Pool](https://github.com/clanbob/Luau-Thread-Pool). It is required at this path:
+CallBack runs its listeners on a thread pool from [Luau-Thread-Pool](https://github.com/clanbob/Luau-Thread-Pool), which it requires as `script.Parent.Thread`.
 
-```luau
-local thread_module = require(game.ReplicatedStorage.Untils.Thread)
+### Wally
+
+```toml
+[dependencies]
+CallBack = "clanbob/callback@0.1.0"
 ```
 
-Put `Thread.luau` there, or change that line to wherever you keep it. Then:
+Wally installs the thread pool for you.
+
+```luau
+local CallBack = require(ReplicatedStorage.Packages.CallBack)
+```
+
+### Rojo or by hand
+
+Sync this repo with Rojo (`default.project.json` builds a ModuleScript named `CallBack`) or paste `src/init.luau` into a ModuleScript. Then put the [Thread](https://github.com/clanbob/Luau-Thread-Pool) module **next to it** under the name `Thread`.
 
 ```luau
 local CallBack = require(path.To.CallBack)
@@ -225,8 +236,12 @@ Every group's listeners run on one dynamic thread pool (cap 64 workers, audited 
 
 ## Files
 
-- `CallBack.luau`: the Roblox module described above.
-- `CallBackLite.lua`: a smaller standalone port for standard Lua 5.1/5.2+, with global groups only.
+- `src/init.luau`: the Roblox module described above.
+- `extras/CallBackLite.lua`: a smaller standalone port for standard Lua 5.1/5.2+, with global groups only. It isn't part of the Wally package.
+
+## License
+
+MIT. See `LICENSE`.
 
 ## Author
 
